@@ -23,7 +23,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - 使用 ConcurrentHashMap 存储计数数组，AtomicInteger 维护段游标；
  * - 计数递增为无锁数组操作，rotate 仅清零新段，避免大范围写冲突；
  * - 统计为近似滑窗，保证在高并发下的稳定与低开销。
+ * 工作说明：
+ * - 单例实例：HotKeyDetector 是一个全局单例，所有条目共享同一个实例
+ * - 唯一标识：每个条目通过 itemId 生成唯一的 hotKeyId
+ * - 独立计数：每个 hotKeyId 在 counters 中对应一个独立的计数数组
+ * - 滑动窗口：每个计数数组使用滑动窗口机制统计最近 60 秒的访问次数
+ * - 热度计算：通过累加所有分段的计数得到总热度，用于判断热点等级
  */
+
 @Component
 public class HotKeyDetector {
     public enum Level { NONE, LOW, MEDIUM, HIGH }
@@ -57,7 +64,7 @@ public class HotKeyDetector {
         int next = (current.get() + 1) % segments;
         current.set(next);
         for (int[] arr : counters.values()) {
-            arr[next] = 0;
+            arr[next] = 0; // 清楚历史数据，实现滑动窗口统计
         }
     }
 

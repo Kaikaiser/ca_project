@@ -86,16 +86,22 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      * @param currentUserIdNullable 当前用户 ID（为空表示匿名）
      * @return 带分页信息的 Feed 列表（liked/faved 为用户维度）
      */
+    /**
+     * Feed 中的每个条目只有在调用 recordItemHotKey 方法时才会进行热度计数。但这并不意味着计数会很少，因为:
+     * 1.每次访问都会触发：每当用户访问包含该条目的 Feed 页面时，都会对该条目调用 recordItemHotKey
+     * 2.滑动窗口累积：热度是最近 60 秒内的访问次数总和，而不是单次计数
+     * 3.高频访问累加：热门条目会被多次访问，热度会快速累积
+     */
     public FeedPageResponse getPublicFeed(int page, int size, Long currentUserIdNullable) {
         int safeSize = Math.min(Math.max(size, 1), 50);
         int safePage = Math.max(page, 1);
-        // 这个 localPageKey 是本地缓存的页面 Key（非 Redis）
+        // 这个 localPageKey 是本地缓存Caffeine的页面 Key（非 Redis）
         String localPageKey = cacheKey(safePage, safeSize);
 
         // 按小时分片的片段缓存键：降低跨小时内容更新导致的大面积失效风险
         // 将分页维度（size/page）与时间维度（hourSlot）组合，避免热门页在整站失效时同时回源
         long hourSlot = System.currentTimeMillis() / 3600000L;
-        String idsKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage;
+        String idsKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage; // idsKey存储的是页面feed中的条目id列表
         String hasMoreKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage + ":hasMore";
 
         // L1: 先从本地缓存拿数据，高并发时抗 80% 流量
@@ -129,12 +135,12 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
 
         // 当上述两级缓存都没有数据，说明需要回源查数据库
         // 为了防止高并发下（例如 1000 个请求同时访问同一页）
-        // 所有请求同时打到数据库（造成 缓存击穿 ），这里使用了锁
+        // 所有请求同时打到数据库（造成 缓存击穿），这里使用了锁
         // 单航班机制：以 idsKey 作为“航班号”
-        // 并发下同一页只允许一个请求回源数据库，其余在锁内优先重查缓存，避免击穿惊群
+        // 并发下同一页只允许一个请求回源数据库，其余在锁内优先重查缓存，避免击穿集群
         Object lock = singleFlight.computeIfAbsent(idsKey, k -> new Object());
         synchronized (lock) {
-            // 重查 L2 缓存，避免重复回源
+            // 重查 L2 缓存，避免多线程下重复回源加载数据
             FeedPageResponse again = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
             if (again != null) {
                 feedPublicCache.put(localPageKey, again);
@@ -149,7 +155,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
                 return again;
             }
 
-            // 数据库回源：读取 size+1 以判断是否有下一页，后裁剪为当前页
+            // 数据库回源：读取 size+1 以判断是否有下一页，后裁剪为当前页，hasMore表示是否有下一页
             int offset = (safePage - 1) * safeSize;
             List<KnowPostFeedRow> rows = mapper.listFeedPublic(safeSize + 1, offset);
             boolean hasMore = rows.size() > safeSize;
@@ -163,14 +169,14 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             FeedPageResponse respForCache = new FeedPageResponse(items, safePage, safeSize, hasMore);
             // 片段缓存（ids/item/count）TTL 更长并加入随机抖动，降低同一时刻大量过期
             int baseTtl = 60;
-            int jitter = ThreadLocalRandom.current().nextInt(30);
+            int jitter = ThreadLocalRandom.current().nextInt(30); // 60-90s
             Duration frTtl = Duration.ofSeconds(baseTtl + jitter);
 
             // 写入片段缓存与本地缓存
             writeCaches(localPageKey, idsKey, hasMoreKey, safeSize, rows, items, hasMore, frTtl);
             feedPublicCache.put(localPageKey, respForCache);
 
-            // 返回时覆盖用户维度状态，不写回缓存
+            // 返回时覆盖用户维度状态（点赞/收藏数），不写回缓存
             List<FeedItemResponse> enriched = enrich(items, currentUserIdNullable);
             log.info("feed.public source=db localPageKey={} page={} size={} hasMore={}", localPageKey, safePage, safeSize, hasMore);
             // 释放单航班锁，允许后续请求正常进入
@@ -190,7 +196,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         hotKey.record(hotKeyId);
         
         int baseTtl = 60;
-        int target = hotKey.ttlForPublic(baseTtl, hotKeyId);
+        int target = hotKey.ttlForPublic(baseTtl, hotKeyId); // 计算公共页面的动态 TTL：基准 TTL + 等级扩展秒数。
         
         // 延长该内容的详情片段缓存
         String itemKey = "feed:item:" + itemId;
@@ -238,7 +244,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      * - itemKey：每个条目基础信息
      * - countKey：点赞/收藏计数
      * 若缺片段则回源修补并写回软缓存。
-     * @param idsKey Redis 列表 Key
+     * @param idsKey Redis 条目id列表 Key
      * @param hasMoreKey Redis 软缓存 hasMore Key
      * @param page 页码
      * @param size 每页大小
@@ -246,7 +252,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      * @return 组装完成的页面；不存在时返回 null
      */
     private FeedPageResponse assembleFromCache(String idsKey, String hasMoreKey, int page, int size, Long uid) {
-        // 需要展示知文的 ID 列表
+        // 从 Redis 获取需要展示知文的 ID 列表
         List<String> idList = redis.opsForList().range(idsKey, 0, size - 1);
         String hasMoreStr = redis.opsForValue().get(hasMoreKey);
         if (idList == null || idList.isEmpty()) {
@@ -258,7 +264,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         for (String id : idList) {
             itemKeys.add("feed:item:" + id);
         }
-        // 批量获取知文 元数据
+        // 批量获取知文 元数据（FeedItemResponse的string序列化） 这就是在redis中的知文存储方式 itemKeys
         List<String> itemJsons = redis.opsForValue().multiGet(itemKeys);
 
         List<FeedItemResponse> items = new ArrayList<>(idList.size());
@@ -271,12 +277,13 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             }
 
             try {
+                // 序列化转为 FeedItemResponse 对象
                 items.add(objectMapper.readValue(itemJson, FeedItemResponse.class));
             } catch (Exception e) {
                 return null;
             }
         }
-
+        // 叠加用户维度状态和计数
         List<FeedItemResponse> enriched = new ArrayList<>(idList.size());
         for (int i = 0; i < idList.size(); i++) {
             FeedItemResponse base = items.get(i);
@@ -321,25 +328,30 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      * - hasMore：软缓存，满页时缓存 true 10~20s，否则 10s
      * 注意：不再写入 Redis 整页缓存 (pageKey)，避免双重存储。
      * @param pageKey 页面缓存 Key (用于反向索引引用)
-     * @param idsKey ID 列表 Key
+     * @param idsKey 条目 ID 列表 Key
      * @param hasMoreKey 软缓存 Key
      * @param size 每页大小
      * @param rows 原始行数据
      * @param items 条目列表（计数已填充，liked/faved 为空）
      * @param hasMore 是否还有更多
      * @param frTtl 片段缓存 TTL
+     *
+     * 数据库原始数据 -> 条目列表id(idsKey) -> Redis List 左侧批量插入
+     * items -> FeedItemResponse序列化 -> Redis String 存储在 itemKey
      */
+
     private void writeCaches(String pageKey, String idsKey, String hasMoreKey, int size, List<KnowPostFeedRow> rows, List<FeedItemResponse> items, boolean hasMore, Duration frTtl) {
         List<String> idVals = new ArrayList<>();
-
+        // 通过原始行数据构建 条目ID列表 idsKey -> 条目id列表
         for (KnowPostFeedRow r : rows) {
             idVals.add(String.valueOf(r.getId()));
         }
 
         if (!idVals.isEmpty()) {
-            redis.opsForList().leftPushAll(idsKey, idVals);
+            // 写入 ID 列表
+            redis.opsForList().leftPushAll(idsKey, idVals); // 往 Redis List 左侧批量插入
             redis.expire(idsKey, frTtl);
-            // 软缓存 hasMore：仅在满页时缓存 true，TTL 很短
+            // 写入 hasMore 标志 软缓存 hasMore：仅在满页时缓存 true，TTL 很短（10-20s）
             if (idVals.size() == size && hasMore) {
                 redis.opsForValue().set(hasMoreKey, "1", Duration.ofSeconds(10 + ThreadLocalRandom.current().nextInt(11)));
             } else {
@@ -359,6 +371,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
 
             try {
                 String itemKey = "feed:item:" + it.id();
+                // 写入每个条目的详细信息  -> FeedItemResponse 转为 JSON 字符串存储在 Redis 中
                 String itemJson = objectMapper.writeValueAsString(it);
                 redis.opsForValue().set(itemKey, itemJson, frTtl);
             } catch (Exception ignored) {}
@@ -389,7 +402,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         int safeSize = Math.min(Math.max(size, 1), 50);
         int safePage = Math.max(page, 1);
         String key = myCacheKey(userId, safePage, safeSize);
-
+        // 本地 Caffeine 缓存命中
         FeedPageResponse local = feedMineCache.getIfPresent(key);
         if (local != null) {
             hotKey.record(key);
@@ -397,7 +410,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             log.info("feed.mine source=local key={} page={} size={} user={}", key, safePage, safeSize, userId);
             return local;
         }
-
+        // 从 Redis 页面缓存获取数据
         String cached = redis.opsForValue().get(key);
         if (cached != null) {
             try {
@@ -415,7 +428,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             }
             } catch (Exception ignored) {}
         }
-
+        // 从数据库查询数据
         int offset = (safePage - 1) * safeSize;
         List<KnowPostFeedRow> rows = mapper.listMyPublished(userId, safeSize + 1, offset);
         boolean hasMore = rows.size() > safeSize;
@@ -425,12 +438,12 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
 
         FeedPageResponse resp = new FeedPageResponse(items, safePage, safeSize, hasMore);
         try {
-            String json = objectMapper.writeValueAsString(resp);
+            String json = objectMapper.writeValueAsString(resp); // 把 FeedPageResponse 转为 JSON 字符串存储在 Redis 中
             int baseTtl = 30; // 用户维度列表缓存更短
             int jitter = ThreadLocalRandom.current().nextInt(20);
-            redis.opsForValue().set(key, json, Duration.ofSeconds(baseTtl + jitter));
+            redis.opsForValue().set(key, json, Duration.ofSeconds(baseTtl + jitter)); // 30-50s 随机 TTL ，避免缓存雪崩
             feedMineCache.put(key, resp);
-            hotKey.record(key);
+            hotKey.record(key); // 记录热度
         } catch (Exception ignored) {}
         log.info("feed.mine source=db key={} page={} size={} user={} hasMore={}", key, safePage, safeSize, userId, hasMore);
         return resp;
