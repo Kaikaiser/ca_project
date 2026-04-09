@@ -91,6 +91,21 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      * 1.每次访问都会触发：每当用户访问包含该条目的 Feed 页面时，都会对该条目调用 recordItemHotKey
      * 2.滑动窗口累积：热度是最近 60 秒内的访问次数总和，而不是单次计数
      * 3.高频访问累加：热门条目会被多次访问，热度会快速累积
+     *
+     * getPublicFeed 实现的是三级缓存架构，但这里的"三级"指的是缓存层级，不包括数据库：
+     *
+     * 1.第一级缓存：本地 Caffeine 缓存（L1）
+     *
+     * 响应速度极快，能抗 80% 的流量
+     * 存储完整的 FeedPageResponse 对象
+     * 2.第二级缓存：Redis 片段缓存（L2）
+     *
+     * 分布式共享，确保多实例数据一致
+     * 存储片段化数据（ID 列表、条目详情、分页标志）
+     * 3.第三级缓存：数据库（数据源，非缓存）
+     *
+     * 作为最终数据源，确保数据一致性
+     * 当缓存未命中时，从数据库加载数据并更新缓存
      */
     public FeedPageResponse getPublicFeed(int page, int size, Long currentUserIdNullable) {
         int safeSize = Math.min(Math.max(size, 1), 50);
@@ -141,6 +156,15 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         Object lock = singleFlight.computeIfAbsent(idsKey, k -> new Object());
         synchronized (lock) {
             // 重查 L2 缓存，避免多线程下重复回源加载数据
+            /***
+             * --单航班机制工作原理--
+             * 初始状态：缓存未命中，多个线程（A、B、C）同时请求同一个Feed页面
+             * 线程A获取锁：线程A首先获取锁，开始执行数据库回源
+             * 线程B等待锁：线程B发现缓存未命中，等待线程A释放锁
+             * 线程A完成回源：线程A执行数据库查询，更新Redis缓存和本地缓存
+             * 线程B获得锁：线程B获得锁后，如果直接执行数据库查询，会导致重复回源
+             * 重查缓存：线程B在锁内重查缓存，发现数据已被线程A更新，直接返回缓存数据，避免重复查询
+             */
             FeedPageResponse again = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
             if (again != null) {
                 feedPublicCache.put(localPageKey, again);
@@ -397,6 +421,22 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      * @param page 页码（≥1）
      * @param size 每页数量（1~50）
      * @return 带分页信息的个人发布列表
+     */
+    /**
+     getMyPublished 函数使用的是二级缓存架构：
+
+     1.第一级缓存：本地 Caffeine 缓存
+
+     响应速度极快，能抗高并发
+     存储完整的 FeedPageResponse 对象
+     2.第二级缓存：Redis 页面缓存
+
+     分布式共享，确保多实例数据一致
+     存储完整的 FeedPageResponse JSON 字符串
+     3.数据源：数据库
+
+     作为最终数据源，确保数据一致性
+     不是缓存，而是数据的原始来源
      */
     public FeedPageResponse getMyPublished(long userId, int page, int size) {
         int safeSize = Math.min(Math.max(size, 1), 50);
